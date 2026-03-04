@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bouncing Balls</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { overflow: hidden; font-family: 'Share Tech Mono', monospace; background: #1a5c00; cursor: crosshair; }
+  #timer-bar {
+    position: fixed; top: 0; left: 0; right: 0; height: 48px;
+    background: rgba(20,60,10,0.92); backdrop-filter: blur(12px);
+    border-bottom: 3px solid #4caf10;
+    display: flex; align-items: center; justify-content: center; z-index: 100;
+  }
+  #timer-label { color: rgba(180,255,120,0.6); font-size: 11px; letter-spacing: 0.2em; text-transform: uppercase; margin-right: 16px; }
+  #timer-display { color: #ccff66; font-size: 15px; letter-spacing: 0.12em; }
+  #timer-display span { color: rgba(180,255,100,0.45); font-size: 11px; margin-left: 2px; margin-right: 8px; }
+  #hint {
+    position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+    color: rgba(200,255,150,0.55); font-size: 11px; letter-spacing: 0.12em;
+    font-family: 'Share Tech Mono', monospace; pointer-events: none; z-index: 100; white-space: nowrap;
+  }
+  canvas { display: block; margin-top: 48px; }
+</style>
+</head>
+<body>
+<div id="timer-bar">
+  <div id="timer-label">open for</div>
+  <div id="timer-display">0<span>s</span></div>
+</div>
+<canvas id="canvas"></canvas>
+<div id="hint">HOLD + DRAG a ball · PULL BACK for power · RELEASE to throw</div>
+<script>
+// ── Audio ──────────────────────────────────────────────────────────────────────
+let audioCtx = null;
+function getAC() { if (!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)(); return audioCtx; }
+['click','touchstart'].forEach(ev => document.addEventListener(ev, ()=>getAC(), {once:true}));
+function playBounce(type, strength) {
+  strength = Math.min(1, strength||0.5);
+  try {
+    const ac=getAC(), osc=ac.createOscillator(), gain=ac.createGain();
+    osc.connect(gain); gain.connect(ac.destination);
+    const vol = Math.min(0.45, 0.1+strength*0.35);
+    if (type==='wall') {
+      osc.type='sine';
+      osc.frequency.setValueAtTime(160+strength*80, ac.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(65, ac.currentTime+0.14);
+      gain.gain.setValueAtTime(vol, ac.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ac.currentTime+0.14);
+      osc.start(); osc.stop(ac.currentTime+0.14);
+    } else {
+      osc.type='triangle';
+      const p=280+Math.random()*380;
+      osc.frequency.setValueAtTime(p, ac.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(p*0.45, ac.currentTime+0.1);
+      gain.gain.setValueAtTime(vol, ac.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ac.currentTime+0.1);
+      osc.start(); osc.stop(ac.currentTime+0.1);
+    }
+  } catch(e) {}
+}
+const sndCD = new Map();
+function canSound(k) { const n=Date.now(); if(n-(sndCD.get(k)||0)>55){sndCD.set(k,n);return true;} return false; }
+
+// ── Timer ──────────────────────────────────────────────────────────────────────
+const startTime = Date.now();
+const timerEl = document.getElementById('timer-display');
+function formatTime(ms) {
+  let t=Math.floor(ms/1000);
+  const s=t%60;t=Math.floor(t/60);
+  const m=t%60;t=Math.floor(t/60);
+  const h=t%24;t=Math.floor(t/24);
+  const d=t%7;t=Math.floor(t/7);
+  const w=t%52;t=Math.floor(t/52);const y=t;
+  const p=[];
+  if(y)p.push(`${y}<span>yr</span>`);if(w)p.push(`${w}<span>wk</span>`);
+  if(d)p.push(`${d}<span>d</span>`);if(h)p.push(`${h}<span>h</span>`);
+  if(m)p.push(`${String(m).padStart(2,'0')}<span>m</span>`);
+  p.push(`${String(s).padStart(2,'0')}<span>s</span>`);
+  return p.join(' ');
+}
+setInterval(()=>{ timerEl.innerHTML=formatTime(Date.now()-startTime); },1000);
+
+// ── Canvas ─────────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let W, H;
+
+// ── Tile ───────────────────────────────────────────────────────────────────────
+let tilePattern = null;
+function buildTilePattern() {
+  const T=52, off=document.createElement('canvas'); off.width=T; off.height=T;
+  const c=off.getContext('2d');
+  c.fillStyle='#3a9e08'; c.fillRect(0,0,T,T);
+  c.fillStyle='#72c41a'; c.fillRect(0,0,T/2,T/2); c.fillRect(T/2,T/2,T/2,T/2);
+  c.strokeStyle='rgba(0,60,0,0.6)'; c.lineWidth=2.5; c.strokeRect(1.25,1.25,T-2.5,T-2.5);
+  c.strokeStyle='rgba(200,255,130,0.2)'; c.lineWidth=1;
+  c.beginPath(); c.moveTo(3,T-3); c.lineTo(3,3); c.lineTo(T-3,3); c.stroke();
+  tilePattern=ctx.createPattern(off,'repeat');
+}
+
+// ── Warp (faster speed) ────────────────────────────────────────────────────────
+const waves = Array.from({length:5}, ()=>({
+  ax:(Math.random()-0.5)*22, ay:(Math.random()-0.5)*22,
+  fx:0.4+Math.random()*0.6, fy:0.4+Math.random()*0.6,
+  px:Math.random()*Math.PI*2, py:Math.random()*Math.PI*2,
+  spx:(Math.random()-0.5)*0.022, spy:(Math.random()-0.5)*0.022, // 3× faster
+}));
+
+function drawBackground() {
+  for(const w of waves){ w.px+=w.spx; w.py+=w.spy; }
+  const STRIP=8, n=Math.ceil(W/STRIP)+1;
+  for(let s=0;s<n;s++){
+    const sx=s*STRIP; let ox=0,oy=0;
+    for(const w of waves){ ox+=w.ax*Math.sin(sx*w.fx*0.014+w.px); oy+=w.ay*Math.cos(sx*w.fy*0.012+w.py); }
+    ctx.save(); ctx.beginPath(); ctx.rect(sx,0,STRIP,H); ctx.clip();
+    ctx.translate(ox,oy); ctx.fillStyle=tilePattern||'#3a9e08';
+    ctx.fillRect(-60,-60,W+120,H+120); ctx.restore();
+  }
+}
+
+function resize() {
+  W=canvas.width=window.innerWidth;
+  H=canvas.height=window.innerHeight-48;
+  buildTilePattern();
+  if(balls&&balls.length){ BASE_R=calcR(); for(const b of balls){b.r=BASE_R*b.sizeMult;b.x=Math.max(b.r,Math.min(W-b.r,b.x));b.y=Math.max(b.r,Math.min(H-b.r,b.y));} }
+}
+window.addEventListener('resize',resize);
+
+// ── Throw ──────────────────────────────────────────────────────────────────────
+const drag={active:false,ball:null,startX:0,startY:0,curX:0,curY:0};
+function evPos(e){if(e.touches&&e.touches.length)return{x:e.touches[0].clientX,y:e.touches[0].clientY-48};return{x:e.clientX,y:e.clientY-48};}
+function ballAt(x,y){let best=null,bestD=Infinity;for(const b of balls){const d=Math.hypot(b.x-x,b.y-y);if(d<b.r+14&&d<bestD){best=b;bestD=d;}}return best;}
+canvas.addEventListener('mousedown',e=>startDrag(e));
+canvas.addEventListener('touchstart',e=>{e.preventDefault();startDrag(e);},{passive:false});
+canvas.addEventListener('mousemove',e=>moveDrag(e));
+canvas.addEventListener('touchmove',e=>{e.preventDefault();moveDrag(e);},{passive:false});
+canvas.addEventListener('mouseup',()=>endDrag()); canvas.addEventListener('touchend',()=>endDrag());
+function startDrag(e){const {x,y}=evPos(e),b=ballAt(x,y);if(b){drag.active=true;drag.ball=b;drag.startX=x;drag.startY=y;drag.curX=x;drag.curY=y;b.held=true;b.vx=0;b.vy=0;}}
+function moveDrag(e){if(!drag.active)return;const{x,y}=evPos(e);drag.curX=x;drag.curY=y;drag.ball.x=x;drag.ball.y=y;}
+function endDrag(){if(!drag.active)return;const b=drag.ball;b.held=false;const dx=drag.startX-drag.curX,dy=drag.startY-drag.curY,dist=Math.hypot(dx,dy);if(dist>8){const f=Math.min(dist*0.22,22);b.vx=(dx/dist)*f;b.vy=(dy/dist)*f;}else{b.vx=0;b.vy=0;}drag.active=false;drag.ball=null;}
+function drawThrowIndicator(){
+  if(!drag.active||!drag.ball)return;
+  const b=drag.ball,dx=drag.startX-drag.curX,dy=drag.startY-drag.curY,dist=Math.hypot(dx,dy);
+  if(dist<6)return;
+  const ex=b.x+dx,ey=b.y+dy;
+  ctx.save(); ctx.setLineDash([6,5]); ctx.strokeStyle='rgba(255,255,180,0.75)'; ctx.lineWidth=2.5;
+  ctx.beginPath(); ctx.moveTo(b.x,b.y); ctx.lineTo(ex,ey); ctx.stroke(); ctx.setLineDash([]);
+  const ang=Math.atan2(dy,dx),al=14;
+  ctx.beginPath(); ctx.moveTo(ex,ey); ctx.lineTo(ex-al*Math.cos(ang-0.4),ey-al*Math.sin(ang-0.4)); ctx.lineTo(ex-al*Math.cos(ang+0.4),ey-al*Math.sin(ang+0.4)); ctx.closePath(); ctx.fillStyle='rgba(255,255,180,0.9)'; ctx.fill();
+  const f=Math.min(dist*0.22,22),pct=f/22,mw=60,mh=8,mx=ex-mw/2,my=ey+18;
+  ctx.fillStyle='rgba(0,0,0,0.4)'; ctx.beginPath(); ctx.roundRect(mx,my,mw,mh,4); ctx.fill();
+  ctx.fillStyle=`hsl(${120-pct*120},90%,55%)`; ctx.beginPath(); ctx.roundRect(mx,my,mw*pct,mh,4); ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,0.3)'; ctx.lineWidth=1; ctx.beginPath(); ctx.roundRect(mx,my,mw,mh,4); ctx.stroke();
+  ctx.restore();
+}
+
+// ── 14 Unique Merge-style faces ────────────────────────────────────────────────
+// Each face fn receives (ctx, r) and draws at 0,0 center
+// Style: flat, bold, emoji-like — based on Merge! Classic ball faces
+
+const FACES = [
+
+  // 0 — Paul: super happy, classic big smile, dot eyes (very happy Reggie face)
+  function faceHappy(ctx, r) {
+    // Eyes: two shiny dots
+    for (const ex of [-r*0.28, r*0.28]) {
+      ctx.beginPath(); ctx.arc(ex, -r*0.12, r*0.1, 0, Math.PI*2);
+      ctx.fillStyle='#111'; ctx.fill();
+      ctx.beginPath(); ctx.arc(ex+r*0.04, -r*0.18, r*0.04, 0, Math.PI*2);
+      ctx.fillStyle='#fff'; ctx.fill();
+    }
+    // Big beaming smile
+    ctx.beginPath(); ctx.arc(0, r*0.08, r*0.42, 0.15, Math.PI-0.15);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.1; ctx.lineCap='round'; ctx.stroke();
+    // Rosy cheeks
+    for (const ex of [-r*0.52, r*0.52]) {
+      ctx.beginPath(); ctx.ellipse(ex, r*0.2, r*0.13, r*0.09, 0, 0, Math.PI*2);
+      ctx.fillStyle='rgba(255,100,100,0.4)'; ctx.fill();
+    }
+  },
+
+  // 1 — Shoutford: YELLING, wide-open O mouth, raised brows
+  function faceYelling(ctx, r) {
+    // Arched angry brows
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(-r*0.42,-r*0.28); ctx.quadraticCurveTo(-r*0.28,-r*0.44,-r*0.14,-r*0.28); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(r*0.42,-r*0.28); ctx.quadraticCurveTo(r*0.28,-r*0.44,r*0.14,-r*0.28); ctx.stroke();
+    // Eyes: small angry slits
+    for (const ex of [-r*0.27, r*0.27]) {
+      ctx.beginPath(); ctx.ellipse(ex,-r*0.14,r*0.1,r*0.07,0,0,Math.PI*2);
+      ctx.fillStyle='#111'; ctx.fill();
+    }
+    // Wide O mouth
+    ctx.beginPath(); ctx.ellipse(0,r*0.28,r*0.22,r*0.28,0,0,Math.PI*2);
+    ctx.fillStyle='#222'; ctx.fill();
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.07; ctx.stroke();
+    // Teeth top
+    ctx.fillStyle='#fff';
+    ctx.fillRect(-r*0.18, r*0.04, r*0.36, r*0.14);
+  },
+
+  // 2 — Wharfington: smug half-smile, one raised brow, side-eye
+  function faceSmug(ctx, r) {
+    // Normal left brow, raised right brow
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(-r*0.42,-r*0.26); ctx.lineTo(-r*0.14,-r*0.26); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(r*0.14,-r*0.36); ctx.lineTo(r*0.42,-r*0.24); ctx.stroke();
+    // Eyes
+    ctx.beginPath(); ctx.ellipse(-r*0.28,-r*0.14,r*0.11,r*0.1,0,0,Math.PI*2); ctx.fillStyle='#111'; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(r*0.28,-r*0.18,r*0.11,r*0.07,0,0,Math.PI*2); ctx.fillStyle='#111'; ctx.fill();
+    // Smirk — off to one side
+    ctx.beginPath(); ctx.moveTo(-r*0.05,r*0.22); ctx.quadraticCurveTo(r*0.18,r*0.38,r*0.38,r*0.22);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09; ctx.stroke();
+  },
+
+  // 3 — Michael: UwU face (happy squinty eyes, small smile)
+  function faceUwU(ctx, r) {
+    // ^ ^ squint eyes
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.1; ctx.lineCap='round';
+    for (const ex of [-r*0.28, r*0.28]) {
+      ctx.beginPath(); ctx.moveTo(ex-r*0.14,-r*0.1); ctx.quadraticCurveTo(ex,-r*0.26,ex+r*0.14,-r*0.1); ctx.stroke();
+    }
+    // Small cute mouth
+    ctx.beginPath(); ctx.moveTo(-r*0.14,r*0.24); ctx.quadraticCurveTo(0,r*0.4,r*0.14,r*0.24);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09; ctx.stroke();
+    // blush
+    for(const ex of [-r*0.48,r*0.48]){
+      ctx.beginPath();ctx.ellipse(ex,r*0.12,r*0.13,r*0.08,0,0,Math.PI*2);
+      ctx.fillStyle='rgba(255,100,100,0.38)';ctx.fill();
+    }
+  },
+
+  // 4 — James: dot eyes, tongue sticking out + smile
+  function faceTongue(ctx, r) {
+    // Dot eyes
+    for (const ex of [-r*0.27, r*0.27]) {
+      ctx.beginPath(); ctx.arc(ex,-r*0.18,r*0.1,0,Math.PI*2); ctx.fillStyle='#111'; ctx.fill();
+    }
+    // Smile
+    ctx.beginPath(); ctx.arc(0,r*0.06,r*0.32,0.2,Math.PI-0.2);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.1; ctx.lineCap='round'; ctx.stroke();
+    // Tongue
+    ctx.beginPath(); ctx.ellipse(0,r*0.44,r*0.15,r*0.18,0,0,Math.PI*2);
+    ctx.fillStyle='#ff6680'; ctx.fill();
+    ctx.strokeStyle='rgba(0,0,0,0.3)'; ctx.lineWidth=r*0.05; ctx.stroke();
+  },
+
+  // 5 — Mr.Teetertotter: dizzy X eyes, wavy neutral mouth
+  function faceDizzy(ctx, r) {
+    // X eyes
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.1; ctx.lineCap='round';
+    for (const ex of [-r*0.28, r*0.28]) {
+      ctx.beginPath(); ctx.moveTo(ex-r*0.1,-r*0.24); ctx.lineTo(ex+r*0.1,-r*0.04); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(ex+r*0.1,-r*0.24); ctx.lineTo(ex-r*0.1,-r*0.04); ctx.stroke();
+    }
+    // Wobbly mouth
+    ctx.beginPath(); ctx.moveTo(-r*0.32,r*0.3);
+    ctx.bezierCurveTo(-r*0.16,r*0.18,r*0.0,r*0.44,r*0.16,r*0.3);
+    ctx.bezierCurveTo(r*0.24,r*0.22,r*0.3,r*0.36,r*0.36,r*0.28);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09; ctx.stroke();
+  },
+
+  // 6 — Chad: cool sunglasses, confident grin
+  function faceCool(ctx, r) {
+    // Sunglasses bar
+    ctx.fillStyle='#111';
+    ctx.beginPath(); ctx.roundRect(-r*0.48,-r*0.26,r*0.96,r*0.02,2); ctx.fill();
+    // Left lens
+    ctx.beginPath(); ctx.ellipse(-r*0.27,-r*0.18,r*0.19,r*0.15,0,0,Math.PI*2);
+    ctx.fillStyle='rgba(0,0,0,0.85)'; ctx.fill(); ctx.strokeStyle='#111'; ctx.lineWidth=r*0.06; ctx.stroke();
+    // Lens shine
+    ctx.beginPath(); ctx.ellipse(-r*0.32,-r*0.22,r*0.06,r*0.04,-0.4,0,Math.PI*2); ctx.fillStyle='rgba(255,255,255,0.35)'; ctx.fill();
+    // Right lens
+    ctx.beginPath(); ctx.ellipse(r*0.27,-r*0.18,r*0.19,r*0.15,0,0,Math.PI*2);
+    ctx.fillStyle='rgba(0,0,0,0.85)'; ctx.fill(); ctx.strokeStyle='#111'; ctx.lineWidth=r*0.06; ctx.stroke();
+    ctx.beginPath(); ctx.ellipse(r*0.22,-r*0.22,r*0.06,r*0.04,-0.4,0,Math.PI*2); ctx.fillStyle='rgba(255,255,255,0.35)'; ctx.fill();
+    // Confident grin
+    ctx.beginPath(); ctx.moveTo(-r*0.3,r*0.24); ctx.quadraticCurveTo(0,r*0.46,r*0.3,r*0.24);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09; ctx.lineCap='round'; ctx.stroke();
+  },
+
+  // 7 — Lil'Tim: sad droopy eyes, big frown
+  function faceSad(ctx, r) {
+    // Droopy sad eyes
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09; ctx.lineCap='round';
+    for (const ex of [-r*0.27, r*0.27]) {
+      // teardrop shaped — ellipse angled
+      ctx.beginPath(); ctx.ellipse(ex,-r*0.15,r*0.12,r*0.09,-0.3,0,Math.PI*2); ctx.fillStyle='#111'; ctx.fill();
+      // tear
+      ctx.beginPath(); ctx.moveTo(ex+r*0.06,-r*0.05); ctx.quadraticCurveTo(ex+r*0.1,r*0.08,ex+r*0.04,r*0.16);
+      ctx.strokeStyle='rgba(100,180,255,0.85)'; ctx.lineWidth=r*0.06; ctx.stroke();
+    }
+    // Sad brows
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09;
+    ctx.beginPath(); ctx.moveTo(-r*0.42,-r*0.34); ctx.lineTo(-r*0.14,-r*0.28); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(r*0.42,-r*0.34); ctx.lineTo(r*0.14,-r*0.28); ctx.stroke();
+    // Big frown
+    ctx.beginPath(); ctx.arc(0,r*0.56,r*0.36,Math.PI+0.3,Math.PI*2-0.3);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.1; ctx.stroke();
+  },
+
+  // 8 — Them: creepy wide eyes, unsettling smile
+  function faceCreepy(ctx, r) {
+    // Wide staring eyes
+    for (const ex of [-r*0.27, r*0.27]) {
+      ctx.beginPath(); ctx.arc(ex,-r*0.14,r*0.17,0,Math.PI*2); ctx.fillStyle='#fff'; ctx.fill();
+      ctx.strokeStyle='#111'; ctx.lineWidth=r*0.06; ctx.stroke();
+      // Iris
+      ctx.beginPath(); ctx.arc(ex,-r*0.14,r*0.1,0,Math.PI*2); ctx.fillStyle='#c00'; ctx.fill();
+      // Pupil
+      ctx.beginPath(); ctx.arc(ex,-r*0.14,r*0.05,0,Math.PI*2); ctx.fillStyle='#111'; ctx.fill();
+      // Shine
+      ctx.beginPath(); ctx.arc(ex-r*0.04,-r*0.19,r*0.03,0,Math.PI*2); ctx.fillStyle='#fff'; ctx.fill();
+    }
+    // Wide creepy smile, too many teeth
+    ctx.beginPath(); ctx.arc(0,r*0.1,r*0.4,0.05,Math.PI-0.05);
+    ctx.fillStyle='#111'; ctx.fill();
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.08; ctx.stroke();
+    // Teeth
+    ctx.fillStyle='#fff';
+    const tw=r*0.72, tx=-r*0.36, ty=r*0.1, th=r*0.18;
+    for (let i=0;i<5;i++) { ctx.fillRect(tx+i*(tw/5)+r*0.03, ty, tw/5-r*0.04, th); }
+  },
+
+  // 9 — Employee of the Month: business face — tie, neutral confident look
+  function faceBusiness(ctx, r) {
+    // Normal brows
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.08; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(-r*0.42,-r*0.3); ctx.lineTo(-r*0.14,-r*0.3); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(r*0.14,-r*0.3); ctx.lineTo(r*0.42,-r*0.3); ctx.stroke();
+    // Eyes — rectangular business eyes
+    for (const ex of [-r*0.28, r*0.28]) {
+      ctx.beginPath(); ctx.roundRect(ex-r*0.13,-r*0.24,r*0.26,r*0.18,r*0.04);
+      ctx.fillStyle='#111'; ctx.fill();
+    }
+    // Flat business mouth
+    ctx.beginPath(); ctx.moveTo(-r*0.28,r*0.28); ctx.lineTo(r*0.28,r*0.28);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09; ctx.stroke();
+  },
+
+  // 10 — Hn: confused/skeptical look — one squint, one wide, mouth line
+  function faceSkeptic(ctx, r) {
+    // One normal eye
+    ctx.beginPath(); ctx.arc(-r*0.28,-r*0.14,r*0.13,0,Math.PI*2); ctx.fillStyle='#111'; ctx.fill();
+    // One squinted eye (line)
+    ctx.beginPath(); ctx.moveTo(r*0.14,-r*0.14); ctx.lineTo(r*0.42,-r*0.14);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.1; ctx.lineCap='round'; ctx.stroke();
+    // Skeptical brow
+    ctx.beginPath(); ctx.moveTo(r*0.12,-r*0.28); ctx.lineTo(r*0.44,-r*0.22);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.08; ctx.stroke();
+    // Other brow raised
+    ctx.beginPath(); ctx.moveTo(-r*0.44,-r*0.3); ctx.lineTo(-r*0.12,-r*0.3); ctx.stroke();
+    // Hmm mouth — flat slight curve
+    ctx.beginPath(); ctx.moveTo(-r*0.28,r*0.28); ctx.quadraticCurveTo(0,r*0.2,r*0.28,r*0.28);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09; ctx.lineCap='round'; ctx.stroke();
+  },
+
+  // 11 — The Enlightened One: closed eyes, peaceful zen smile
+  function faceZen(ctx, r) {
+    // Closed curved eyes (peaceful)
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.1; ctx.lineCap='round';
+    for (const ex of [-r*0.28, r*0.28]) {
+      ctx.beginPath(); ctx.moveTo(ex-r*0.14,-r*0.12); ctx.quadraticCurveTo(ex,-r*0.26,ex+r*0.14,-r*0.12); ctx.stroke();
+    }
+    // Gentle smile
+    ctx.beginPath(); ctx.moveTo(-r*0.28,r*0.2); ctx.quadraticCurveTo(0,r*0.42,r*0.28,r*0.2);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09; ctx.stroke();
+    // Halo
+    ctx.beginPath(); ctx.ellipse(0,-r*0.78,r*0.32,r*0.1,0,0,Math.PI*2);
+    ctx.strokeStyle='rgba(255,220,0,0.9)'; ctx.lineWidth=r*0.07; ctx.stroke();
+  },
+
+  // 12 — The Sad Man / Barbara: crying face with streams of tears
+  function faceCrying(ctx, r) {
+    // Crying eyes — shut tight
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.1; ctx.lineCap='round';
+    for (const ex of [-r*0.28, r*0.28]) {
+      // Shut eye line
+      ctx.beginPath(); ctx.moveTo(ex-r*0.14,-r*0.14); ctx.lineTo(ex+r*0.14,-r*0.14); ctx.stroke();
+      // Tear stream
+      ctx.beginPath(); ctx.moveTo(ex,-r*0.08);
+      ctx.bezierCurveTo(ex-r*0.06,r*0.06,ex+r*0.06,r*0.14,ex,r*0.3);
+      ctx.strokeStyle='rgba(100,180,255,0.85)'; ctx.lineWidth=r*0.09; ctx.stroke();
+      // Tear drop at bottom
+      ctx.beginPath(); ctx.arc(ex,r*0.34,r*0.06,0,Math.PI*2);
+      ctx.fillStyle='rgba(100,180,255,0.85)'; ctx.fill();
+    }
+    // Big sad frown
+    ctx.beginPath(); ctx.arc(0,r*0.58,r*0.32,Math.PI+0.4,Math.PI*2-0.4);
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.1; ctx.lineCap='round'; ctx.stroke();
+    // Sad brows
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.09;
+    ctx.beginPath(); ctx.moveTo(-r*0.42,-r*0.3); ctx.lineTo(-r*0.14,-r*0.24); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(r*0.42,-r*0.3); ctx.lineTo(r*0.14,-r*0.24); ctx.stroke();
+  },
+
+  // 13 — Sphereperson: wink face
+  function faceWink(ctx, r) {
+    // Normal eye left
+    ctx.beginPath(); ctx.arc(-r*0.28,-r*0.14,r*0.12,0,Math.PI*2); ctx.fillStyle='#111'; ctx.fill();
+    ctx.beginPath(); ctx.arc(-r*0.32,-r*0.19,r*0.04,0,Math.PI*2); ctx.fillStyle='#fff'; ctx.fill();
+    // Wink right (closed arc)
+    ctx.strokeStyle='#111'; ctx.lineWidth=r*0.1; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(r*0.14,-r*0.2); ctx.quadraticCurveTo(r*0.28,-r*0.08,r*0.42,-r*0.2); ctx.stroke();
+    // Happy brow
+    ctx.lineWidth=r*0.08;
+    ctx.beginPath(); ctx.moveTo(-r*0.42,-r*0.3); ctx.lineTo(-r*0.14,-r*0.3); ctx.stroke();
+    // Wink brow raised
+    ctx.beginPath(); ctx.moveTo(r*0.12,-r*0.35); ctx.lineTo(r*0.44,-r*0.26); ctx.stroke();
+    // Big smile
+    ctx.beginPath(); ctx.arc(0,r*0.1,r*0.36,0.15,Math.PI-0.15);
+    ctx.lineWidth=r*0.1; ctx.stroke();
+    // blush
+    ctx.beginPath(); ctx.ellipse(r*0.5,r*0.16,r*0.12,r*0.08,0,0,Math.PI*2);
+    ctx.fillStyle='rgba(255,100,100,0.35)'; ctx.fill();
+  },
+
+];
+
+// ── Helpers ────────────────────────────────────────────────────────────────────
+function shadeColor(hex,amt){const n=parseInt(hex.replace('#',''),16);return `rgb(${Math.min(255,Math.max(0,(n>>16)+amt))},${Math.min(255,Math.max(0,((n>>8)&255)+amt))},${Math.min(255,Math.max(0,(n&255)+amt))})`;}
+let BASE_R=30;
+function calcR(){return Math.max(26,Math.min(52,Math.sqrt(W*H)/34));}
+
+const COLORS=[
+  '#FF3B3B','#FF6B00','#FFD600','#1a8fff','#00FFC8',
+  '#a855f7','#4169FF','#e11d48','#FF00CC','#FF69B4',
+  '#FFFFFF','#FF9E00','#06b6d4','#FF4488',
+];
+
+// Size multipliers for each ball — varied range 0.55× to 1.55× BASE_R
+const SIZE_MULTS = [1.0,0.65,1.35,0.75,1.15,0.58,1.5,0.85,1.25,0.62,1.45,0.7,1.1,0.9];
+
+// ── Ball ───────────────────────────────────────────────────────────────────────
+const MIN_SPEED = 1.8; // balls never fall below this speed
+
+class Ball {
+  constructor(color, index) {
+    this.color=color; this.index=index;
+    this.sizeMult = SIZE_MULTS[index] || 1.0;
+    this.r = BASE_R * this.sizeMult;
+    this.held=false;
+    this.x=this.r+Math.random()*(W-this.r*2);
+    this.y=this.r+Math.random()*(H-this.r*2);
+    const spd=2+Math.random()*2.5,ang=Math.random()*Math.PI*2;
+    this.vx=Math.cos(ang)*spd; this.vy=Math.sin(ang)*spd;
+    this.sx=1; this.sy=1; this.sqTimer=0;
+    this.faceIndex=index % FACES.length;
+    this.angle=Math.random()*Math.PI*2; // rolling rotation angle
+  }
+
+  squash(axis,strength){
+    const s=Math.min(0.52,strength*0.07);
+    if(axis==='x'){this.sx=1+s;this.sy=1-s*0.65;}
+    else{this.sy=1+s;this.sx=1-s*0.65;}
+    this.sqTimer=10; // faster — was 14
+  }
+
+  update(balls){
+    if(this.held)return;
+    // Accumulate rolling angle: arc = dist / r, direction from velocity
+    const spd0=Math.hypot(this.vx,this.vy);
+    // Roll: rotate by distance-per-frame / radius, in the direction of travel
+    this.angle += spd0 / this.r * Math.sign(this.vx || 0.001);
+
+    this.x+=this.vx; this.y+=this.vy;
+    this.vx*=0.9995; this.vy*=0.9995;
+    const spd=Math.hypot(this.vx,this.vy);
+
+    // Enforce minimum speed — nudge in current direction or a random one
+    if(spd < MIN_SPEED && !this.held){
+      const dir = spd > 0.01 ? Math.atan2(this.vy,this.vx) : Math.random()*Math.PI*2;
+      this.vx = Math.cos(dir)*MIN_SPEED;
+      this.vy = Math.sin(dir)*MIN_SPEED;
+    }
+    if(this.x-this.r<0){this.x=this.r;this.vx=Math.abs(this.vx);this.squash('x',spd);if(canSound(`wa${this.index}`))playBounce('wall',Math.min(1,spd/12));}
+    if(this.x+this.r>W){this.x=W-this.r;this.vx=-Math.abs(this.vx);this.squash('x',spd);if(canSound(`wb${this.index}`))playBounce('wall',Math.min(1,spd/12));}
+    if(this.y-this.r<0){this.y=this.r;this.vy=Math.abs(this.vy);this.squash('y',spd);if(canSound(`wc${this.index}`))playBounce('wall',Math.min(1,spd/12));}
+    if(this.y+this.r>H){this.y=H-this.r;this.vy=-Math.abs(this.vy);this.squash('y',spd);if(canSound(`wd${this.index}`))playBounce('wall',Math.min(1,spd/12));}
+    // Faster squash recovery
+    if(this.sqTimer>0){this.sqTimer--;}
+    else{this.sx+=(1-this.sx)*0.32;this.sy+=(1-this.sy)*0.32;} // was 0.2
+    // Ball-ball
+    for(const o of balls){
+      if(o===this||o.held)continue;
+      const dx=this.x-o.x,dy=this.y-o.y,dist=Math.hypot(dx,dy),minD=this.r+o.r;
+      if(dist<minD&&dist>0){
+        const ov=(minD-dist)/2,nx=dx/dist,ny=dy/dist;
+        this.x+=nx*ov;this.y+=ny*ov;o.x-=nx*ov;o.y-=ny*ov;
+        const dvx=this.vx-o.vx,dvy=this.vy-o.vy,dot=dvx*nx+dvy*ny;
+        if(dot<0){
+          const cs=Math.abs(dot);
+          this.vx-=dot*nx;this.vy-=dot*ny;o.vx+=dot*nx;o.vy+=dot*ny;
+          const ax=Math.abs(nx)>Math.abs(ny)?'x':'y';
+          this.squash(ax,cs);o.squash(ax,cs);
+          const k=`p${Math.min(this.index,o.index)}-${Math.max(this.index,o.index)}`;
+          if(canSound(k))playBounce('ball',Math.min(1,cs/10));
+        }
+      }
+    }
+  }
+
+  draw(){
+    ctx.save();
+    ctx.translate(this.x,this.y);
+    const sx=this.held?1.1:this.sx, sy=this.held?1.1:this.sy;
+    ctx.scale(sx,sy);
+    const r=this.r;
+    // Shadow
+    ctx.save();ctx.scale(1/sx,1/sy);
+    ctx.beginPath();ctx.ellipse(r*0.12,r*0.88,r*sx*0.72,r*0.16,0,0,Math.PI*2);
+    ctx.fillStyle='rgba(0,0,0,0.2)';ctx.fill();ctx.restore();
+    // Body
+    const g=ctx.createRadialGradient(-r*0.3,-r*0.35,r*0.04,0,0,r);
+    g.addColorStop(0,'#fff');g.addColorStop(0.18,this.color);g.addColorStop(1,shadeColor(this.color,-55));
+    ctx.beginPath();ctx.arc(0,0,r,0,Math.PI*2);ctx.fillStyle=g;ctx.fill();
+    ctx.beginPath();ctx.arc(0,0,r,0,Math.PI*2);ctx.strokeStyle='rgba(0,0,0,0.3)';ctx.lineWidth=1.8;ctx.stroke();
+    // Specular
+    ctx.beginPath();ctx.arc(-r*0.28,-r*0.32,r*0.21,0,Math.PI*2);ctx.fillStyle='rgba(255,255,255,0.6)';ctx.fill();
+    // Face — undeformed, rotated by rolling angle
+    ctx.save();ctx.scale(1/sx,1/sy);ctx.rotate(this.angle);
+    FACES[this.faceIndex](ctx, r);
+    ctx.restore();
+    ctx.restore();
+  }
+}
+
+// ── Init ───────────────────────────────────────────────────────────────────────
+let balls=[];
+function init(){
+  BASE_R=calcR();
+  balls=COLORS.map((c,i)=>new Ball(c,i));
+  for(let it=0;it<100;it++)for(let i=0;i<balls.length;i++)for(let j=i+1;j<balls.length;j++){
+    const a=balls[i],b=balls[j],dx=a.x-b.x,dy=a.y-b.y,dist=Math.hypot(dx,dy),minD=a.r+b.r+2;
+    if(dist<minD&&dist>0){const push=(minD-dist)/2,nx=dx/dist,ny=dy/dist;a.x+=nx*push;a.y+=ny*push;b.x-=nx*push;b.y-=ny*push;}
+  }
+}
+resize(); init();
+
+function loop(){
+  drawBackground();
+  for(const b of balls)b.update(balls);
+  drawThrowIndicator();
+  for(const b of balls)b.draw();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
